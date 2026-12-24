@@ -124,6 +124,7 @@ export interface RuntimeContextInfo {
   charsPerToken?: number;
   /** True when the active model reports non-zero API billing rates (distinguishes LAN proxies from free local rigs). */
   hasModelCost?: boolean;
+  allowFlush?: boolean;
 }
 
 export type GateDecisionReason =

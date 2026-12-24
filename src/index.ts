@@ -1,3 +1,5 @@
+import { lstatSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -10,6 +12,7 @@ import {
   GenerationalEngine,
   providerPromptTokens,
   ProviderUsageMeter,
+  sanitizeSessionId,
   VirtualContextEngine,
   VirtualContextStore,
   type CallDescriber,
@@ -83,10 +86,50 @@ function parseEnvBoolean(name: string, fallback: boolean): boolean {
   return fallback;
 }
 
+function expandPath(raw: string, cwd: string): string {
+  if (raw === "~") return os.homedir();
+  if (raw.startsWith("~/")) return path.join(os.homedir(), raw.slice(2));
+  return path.resolve(cwd, raw);
+}
+
+function defaultAgentDir(cwd: string): string {
+  const raw = process.env.PI_CODING_AGENT_DIR?.trim();
+  return raw ? expandPath(raw, cwd) : path.join(os.homedir(), ".pi", "agent");
+}
+
+function isRealDir(dirPath: string): boolean {
+  try {
+    const st = lstatSync(dirPath);
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function resolveStorageRoot(sessionId: string, cwd: string, storageRoot?: string): string {
+  const envRoot = process.env.VCTX_STORAGE_ROOT?.trim();
+  if (envRoot) return expandPath(envRoot, cwd);
+  if (storageRoot) return storageRoot;
+
+  const defaultRoot = path.join(defaultAgentDir(cwd), "vctx");
+  const sanitized = sanitizeSessionId(sessionId);
+  const piDir = path.join(cwd, ".pi");
+  const legacyRoot = path.join(piDir, "vctx");
+  if (
+    !isRealDir(path.join(defaultRoot, sanitized)) &&
+    isRealDir(piDir) &&
+    isRealDir(legacyRoot) &&
+    isRealDir(path.join(legacyRoot, sanitized))
+  ) {
+    return legacyRoot;
+  }
+  return defaultRoot;
+}
+
 function buildConfig(sessionId: string, cwd: string, storageRoot?: string): EngineConfigInput {
   return {
     sessionId,
-    storageRoot: storageRoot ?? path.join(cwd, ".pi", "vctx"),
+    storageRoot: resolveStorageRoot(sessionId, cwd, storageRoot),
     hotWindowTurns: Math.floor(
       parseEnvNumber("VCTX_HOT_WINDOW", DEFAULT_ENGINE_SETTINGS.hotWindowTurns, 0),
     ),
@@ -401,9 +444,27 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
     }
   });
 
+  const canReadRef = (): boolean => {
+    if (omp) return true;
+    if (typeof pi.getActiveTools !== "function") return true;
+    const activeTools = pi.getActiveTools();
+    if (!Array.isArray(activeTools) || !activeTools.every((t) => typeof t === "string")) {
+      return true;
+    }
+    return activeTools.includes("read_ref");
+  };
+
   const project = <T extends VctxMessageLike>(event: { messages: T[] }, ctx: ExtensionContext) => {
+    const readRefActive = canReadRef();
+    if (!readRefActive && (!engine || engine.getStats().flushCount === 0)) {
+      lastProjectedEquivChars = 0;
+      return undefined;
+    }
     const active = ensureEngine(ctx);
-    const projected = active.projectMessages(event.messages, runtimeFor(ctx));
+    const projected = active.projectMessages(event.messages, {
+      ...runtimeFor(ctx),
+      allowFlush: readRefActive,
+    });
 
     // Calibrate charsPerToken from the exact message+system estimator used by the gate,
     // never from JSON-serialized provider wire payloads.
@@ -481,6 +542,11 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
       return undefined;
     }
 
+    const readRefActive = canReadRef();
+    if (!readRefActive && (!engine || engine.getStats().flushCount === 0)) {
+      return undefined;
+    }
+
     const active = ensureEngine(ctx);
     const runtimeInfo = runtimeFor(ctx);
     const messages = sessionMessages(ctx);
@@ -493,6 +559,10 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
       estimate.projectedTokensBefore < runtimeInfo.contextWindow * 0.92
     ) {
       return { cancel: true };
+    }
+
+    if (!readRefActive) {
+      return undefined;
     }
 
     // Case C: Not enough eligible cold tokens for a meaningful batch -> fall back to Pi compaction
@@ -625,6 +695,13 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
           return;
         }
         case "flush": {
+          if (!canReadRef()) {
+            ctx.ui.notify(
+              omp ? "◇ VCTX · read_ref is inactive; skipped flush" : "pi-vctx: skipped flush because read_ref is not active.",
+              "info",
+            );
+            return;
+          }
           const messages = sessionMessages(ctx);
           const folded = active.forceBatchFold(
             messages,
